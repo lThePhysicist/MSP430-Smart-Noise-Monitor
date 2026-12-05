@@ -16,7 +16,7 @@
 #define D6 BIT4 // P2.4
 #define D7 BIT5 // P2.5
 
-// --- FONKSİYON PROTOTİPLERİ ---
+// --- prototypes ---
 void lcd_init(void);
 void lcd_clear(void);
 void lcd_goto(uint8_t row, uint8_t col);

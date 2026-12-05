@@ -3,9 +3,9 @@
 #include "lcd.h"      
 #include "uart_bt.h"  
 
-#define NUM_SAMPLES 256 // sistemin hafızasını yormamak için ortalama bir değer aldım 8 bit 2^8
+#define NUM_SAMPLES 256 // 2^8 samples: cheap on RAM and the mean is a shift
 
-// --- GÜRÜLTÜ EŞİKLERİ ---
+// --- noise thresholds ---
 #define THRESHOLD_MID  20000  // 20k - 60k: medium noise
 #define THRESHOLD_HIGH 60000  // >= 60k: high noise
 
@@ -15,7 +15,7 @@
 #define STATE_ALARM_HIGH   2
 #define STATE_COOLDOWN     3
 
-volatile uint32_t sum_squares = 0; //volatile değişkenleri interrupt tarafından aniden değişir her seferinde ram'den okur değeri
+volatile uint32_t sum_squares = 0; // written in the ISR, so volatile
 volatile uint16_t sample_count = 0;
 volatile uint8_t rms_ready = 0;
 volatile uint32_t mean_square = 0; 
@@ -23,7 +23,7 @@ volatile uint32_t mean_square = 0;
 volatile uint16_t state_timer = 0;
 volatile uint8_t current_state = STATE_MONITORING; // shared with the timer ISR -> volatile
 
-// Rakamları doğrudan Bluetooth'a at ascii tablosundan çeviriyoruz
+// Print digits over Bluetooth (ASCII)
 void UART_SendNumber(uint32_t num) {
     char buf[12];
     int i = 0;
@@ -32,7 +32,7 @@ void UART_SendNumber(uint32_t num) {
     while (i > 0) { UART_SendChar(buf[--i]); }
 }
 
-// Rakamları doğrudan LCD kütüphanesine at 
+// Print digits on the LCD
 void LCD_SendNumber(uint32_t num) {
     char buf[12];
     int i = 0;
@@ -41,20 +41,20 @@ void LCD_SendNumber(uint32_t num) {
     while (i > 0) { lcd_putc(buf[--i]); }
 }
 
-// --- ALARM FONKSİYONLARI VE HEARTBEAT LOGLARI ---
+// --- alarms and heartbeat logs ---
 
-// Orta Gürültü: 3 Saniye boyunca 3 defa öter
+// Medium noise: beep 3 times over 3 s
 void handle_mid_alarm() {
-    static uint16_t last_log = 0; //static kullandım çünkü fonksiyon bitse bile değer saklanmalı son log attığımız saniyeyi hatırlar
+    static uint16_t last_log = 0; // static: remembers the second of the last log between calls
 
-    // Her 1 saniyede bir Bluetooth'a log at (Donmayı engeller)
+    // log to Bluetooth once a second (keeps the terminal alive)
     if (state_timer - last_log >= 1000) {
         UART_SendString(">>> [ALARM] ORTA GURULTU Uyarisi!\r\n");
         last_log = state_timer;
     }
 
-    if ((state_timer / 500) % 2 == 0) { // state timer her milisaniyede 1 arttığı için ilk 500sn buzzeri susturuyoruz
-        P2OUT |= BIT6;                  // 500 yerine 125 yazarsak saniyede 4 kere öter
+    if ((state_timer / 500) % 2 == 0) { // state_timer counts ms: buzzer on for 500 ms, off for 500 ms
+        P2OUT |= BIT6;                  // 125 instead of 500 -> 4 beeps per second
     } else {
         P2OUT &= ~BIT6; 
     }
@@ -69,17 +69,17 @@ void handle_mid_alarm() {
     }
 }
 
-// Çok Gürültü: 5 Saniye boyunca saniyede 2 defa ötsün
+// High noise: beep twice a second for 5 s
 void handle_high_alarm() {
     static uint16_t last_log = 0;
 
-    // Her 1 saniyede bir Bluetooth'a log at
+    // log to Bluetooth once a second
     if (state_timer - last_log >= 1000) {
         UART_SendString(">>> [ALARM] COK GURULTU TEHLIKESI!\r\n");
         last_log = state_timer;
     }
 
-    if ((state_timer / 250) % 2 == 0) { // bir döngüde 1 ötüp 1 susacağı için 2 şer hesaplarız. 4 defa çalması için 8 döngü, 1000/8 125
+    if ((state_timer / 250) % 2 == 0) { // 250 ms on / 250 ms off
         P2OUT |= BIT6;
     } else {
         P2OUT &= ~BIT6;
@@ -101,13 +101,13 @@ int main(void)
     BCSCTL1 = CALBC1_1MHZ;      
     DCOCTL = CALDCO_1MHZ;
 
-    // --- BUZZER AYARI VE KRİSTAL KİLİDİNİ AÇMA ---
-    P2SEL  &= ~BIT6; // bu pini buzzer için kullandık o yüzden iptal ettim
+    // --- buzzer pin, release the crystal pins ---
+    P2SEL  &= ~BIT6; // P2.6 is XIN by default; use it as GPIO for the buzzer
     P2SEL2 &= ~BIT6; 
     P2DIR |= BIT6;   
     P2OUT &= ~BIT6;  
 
-    // --- MODÜLLERİ BAŞLAT ---
+    // --- init peripherals ---
     lcd_init();   
     UART_Init();
 
@@ -116,7 +116,7 @@ int main(void)
     lcd_puts("Sistem Hazir!  ");
     UART_SendString("\r\n--- Anlik Skor Izleme Basladi ---\r\n");
 
-    // --- ADC (MİKROFON) AYARI ---
+    // --- ADC (microphone) ---
     ADC10CTL0 = SREF_0 + ADC10SHT_2 + ADC10ON;
     ADC10CTL1 = INCH_0;
     ADC10AE0 |= BIT0;
@@ -136,18 +136,18 @@ int main(void)
             {
                 mean_square = sum_squares / NUM_SAMPLES;
                 
-                // 1. BLUETOOTH ANLIK SKOR GÖNDERİMİ
+                // 1. send the score over Bluetooth
                 UART_SendString("Skor: ");
                 UART_SendNumber(mean_square);
                 UART_SendString(" - Durum: ");
 
-                // 2. LCD ANLIK SKOR GÖNDERİMİ
+                // 2. show the score on the LCD
                 lcd_goto(0, 0);       
                 lcd_puts("Skor: ");
                 LCD_SendNumber(mean_square);
                 lcd_puts("    "); 
 
-                // 3. EŞİK KONTROLLERİ VE DURUM METİNLERİ
+                // 3. thresholds and status text
                 if (mean_square >= THRESHOLD_HIGH) 
                 {
                     current_state = STATE_ALARM_HIGH;
@@ -186,7 +186,7 @@ int main(void)
         }
         else if (current_state == STATE_COOLDOWN)
         {
-            // Soğuma modundayken Bluetooth terminali donmasın diye her saniye log at
+            // keep logging every second during cool-down so the BT terminal doesn't look frozen
             static uint16_t last_cool_log = 0;
             if (state_timer - last_cool_log >= 1000) {
                 UART_SendString("... Soguma Bekleniyor ...\r\n");
@@ -201,7 +201,7 @@ int main(void)
     }
 }
 
-// --- TIMER KESMESİ ---
+// --- timer ISR ---
 #pragma vector=TIMER0_A0_VECTOR
 __interrupt void Timer_A (void)
 {
@@ -211,7 +211,7 @@ __interrupt void Timer_A (void)
         ADC10CTL0 |= ENC + ADC10SC;     
         while (ADC10CTL1 & ADC10BUSY);  
         int16_t sample = ADC10MEM;      
-        sample = sample - 512; // ses AC dalga olduğu için 0 noktası orta nokta yani dc offset 512 oluyor
+        sample = sample - 512; // audio is AC: mid-scale 512 is the DC offset
         sum_squares += (uint32_t)((int32_t)sample * (int32_t)sample);
         sample_count++;
         if (sample_count >= NUM_SAMPLES) { rms_ready = 1; }
